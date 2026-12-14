@@ -3955,13 +3955,20 @@ mod tests {
             })
         };
         waiting.recv_timeout(Duration::from_secs(2)).unwrap();
-        let boundary = {
+        let (before_push, boundary) = {
             let mut state = lock_unpoisoned(&shared.0);
+            let before = state.end_offset();
             state.push_bytes(b"BEFORE_LOCK\n");
-            state.end_offset()
+            (before, state.end_offset())
         };
         drop(held);
-        assert_eq!(worker.join().unwrap().unwrap(), boundary);
+        let cursor = worker.join().unwrap().unwrap();
+        // `cmd.exe`'s asynchronous prompt can also arrive right after `BEFORE_LOCK\n`;
+        // what matters is that the cursor was captured after contention, not before it.
+        assert!(
+            cursor >= boundary && boundary > before_push,
+            "cursor={cursor} boundary={boundary} before_push={before_push}"
+        );
         lock_unpoisoned(&shared.0).on_stdin_blocked = None;
         let text = mgr.read_opts(&id, None, Some("AFTER_LOCK"), Some(2_000)).unwrap();
         assert!(text.contains("BEFORE_LOCK") && text.contains("AFTER_LOCK"), "{text}");
