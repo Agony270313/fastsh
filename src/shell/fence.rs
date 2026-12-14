@@ -14,6 +14,16 @@ pub(crate) enum PathAccess {
     Unlink,
 }
 
+/// Returns `true` when `raw` names the POSIX or Win32 null device (`/dev/null`, `NUL`, `\\.\NUL`).
+/// Checked centrally so built-in readers never touch `symlink_metadata("NUL")` (`os error 1`)
+/// and never join `"NUL"` onto `cwd` under `--root`.
+pub(crate) fn is_null_device(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("/dev/null")
+        || raw.eq_ignore_ascii_case("nul")
+        || raw.eq_ignore_ascii_case(r"\\.\nul")
+        || raw.eq_ignore_ascii_case(r"\\?\nul")
+}
+
 #[derive(Clone)]
 pub(crate) struct ExecCtx {
     pub stats: Arc<ExecStats>,
@@ -58,6 +68,19 @@ impl ExecCtx {
             }
         }
         Ok(resolved)
+    }
+
+    /// Reads a built-in file operand through `--root` and `workspace_cache`,
+    /// treating `/dev/null` and `NUL` as a virtual empty readable file without
+    /// touching the host filesystem.
+    pub(crate) fn read_operand(&self, cwd: &Path, raw: &str) -> Result<Arc<Vec<u8>>, String> {
+        if is_null_device(raw) {
+            return Ok(Arc::new(Vec::new()));
+        }
+        let full = self.resolve_path(cwd, raw, PathAccess::Read)?;
+        crate::workspace_cache::global()
+            .read_file_verified(&full)
+            .map_err(|e| format!("{raw}: {e}"))
     }
 
     pub(crate) fn set_fallback_pref(&self, pref: crate::encoding::FallbackPreference) {
