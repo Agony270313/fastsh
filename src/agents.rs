@@ -14,6 +14,10 @@ pub enum JsonServerShape {
     /// `{ "type": "local", "command": "<exe>", "args": [...], "tools": ["*"] }`.
     /// An existing user-customized `tools` array is preserved on re-install.
     CopilotLocal,
+    /// Antigravity 2.0: `{ "command": "<exe>", "args": [...], "tools": { "run": {"eager": true},
+    /// "run_batch": {"eager": true}, "session": {"eager": true} } }` so `mcp_fastsh_*` load directly.
+    /// Existing user entries in `tools` are preserved; install clears `"disabled": true`.
+    AntigravityEager,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +51,10 @@ pub enum HomeBase {
 pub enum DetectMode {
     FileOrDir,
     FileOnly,
-    /// Antigravity App (`~/.gemini/config`) vs IDE (`~/.gemini/antigravity`) precedence.
+    /// Antigravity 2.0 unified `~/.gemini/config/mcp_config.json`, detected from the App
+    /// (`~/.gemini/antigravity`), `agy` CLI (`~/.gemini/antigravity-cli`), or IDE
+    /// (`~/.gemini/antigravity-ide`) directories; an existing legacy
+    /// `~/.gemini/antigravity/mcp_config.json` is kept updated as a second target.
     AntigravityDual,
     /// DSH profiles (`web`, `tui`, `headless`).
     DshProfiles,
@@ -123,8 +130,10 @@ pub enum RuntimeEnvRule {
 /// Tool-name style used when rendering fastsh usage rules for a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleNaming {
-    /// Antigravity's `call_mcp_tool` invocation convention.
-    AntigravityCallMcp,
+    /// Antigravity: eager `mcp_fastsh_run` / `mcp_fastsh_run_batch` / `mcp_fastsh_session` names
+    /// when the host honors `tools.*.eager`, with the `call_mcp_tool` (`ServerName: "fastsh"`)
+    /// convention as the fallback for hosts or subagents that do not.
+    Antigravity,
     /// Host surfaces fastsh tools as `mcp__fastsh__run` (Claude Code, DSH, Pi).
     DoubleUnderscore,
     /// Oh-My-Pi's MCP bridge mints `mcp__<server>_<tool>` names (`mcp__fastsh_run`).
@@ -140,6 +149,10 @@ pub enum RuleFormat {
         naming: RuleNaming,
     },
     MarkedBlock {
+        naming: RuleNaming,
+    },
+    /// Progressive-disclosure skill file owned by fastsh (e.g. `.gemini/config/skills/fastsh/SKILL.md`).
+    SkillFile {
         naming: RuleNaming,
     },
 }
@@ -229,7 +242,7 @@ pub const AGENTS: &[AgentSpec] = &[
             detect_mode: DetectMode::AntigravityDual,
             kind: ConfigKindSpec::JsonServers {
                 path: MCP_SERVERS_PATH,
-                shape: JsonServerShape::Standard,
+                shape: JsonServerShape::AntigravityEager,
                 ensure_schema_version: None,
             },
         },
@@ -239,18 +252,19 @@ pub const AGENTS: &[AgentSpec] = &[
                 rel_path: &[".gemini", "config", "rules", "fastsh.md"],
                 format: RuleFormat::OwnedFile {
                     always_on_frontmatter: true,
-                    naming: RuleNaming::AntigravityCallMcp,
+                    naming: RuleNaming::Antigravity,
                 },
                 requires_dir: None,
             },
+            // Replaces the legacy `~/.gemini/antigravity/global_workflows/fastsh.md`, which
+            // install `--with-rules` and uninstall both remove.
             AgentRuleSpec {
                 base: HomeBase::UserProfile,
-                rel_path: &[".gemini", "antigravity", "global_workflows", "fastsh.md"],
-                format: RuleFormat::OwnedFile {
-                    always_on_frontmatter: false,
-                    naming: RuleNaming::AntigravityCallMcp,
+                rel_path: &[".gemini", "config", "skills", "fastsh", "SKILL.md"],
+                format: RuleFormat::SkillFile {
+                    naming: RuleNaming::Antigravity,
                 },
-                requires_dir: Some((HomeBase::UserProfile, &[".gemini", "antigravity"])),
+                requires_dir: None,
             },
         ],
         hook: Some(AgentHookSpec {
@@ -1169,9 +1183,32 @@ fn matches_runtime_env_rule(vars: &[(String, String)], rule: RuntimeEnvRule) -> 
     }
 }
 
+/// Env-only attribution (no parent-exe fallback); production goes through
+/// [`resolve_mcp_client_with_parent_fallback`] via `metrics::resolve_mcp_client`.
+#[cfg(test)]
 pub fn resolve_mcp_client_with_env(
     raw: &str,
     envs: impl IntoIterator<Item = (String, String)>,
+) -> String {
+    resolve_mcp_client_inner(raw, envs, None)
+}
+
+/// Env-based attribution plus a parent-executable fallback (Issue #97)
+/// consulted only after known-name and runtime-env attribution both fail:
+/// known clientInfo name > runtime env marker > parent exe > slug / `other`.
+/// `parent_exe_basename` is a bare executable name (e.g. `"agy.exe"`), never a path.
+pub fn resolve_mcp_client_with_parent_fallback(
+    raw: &str,
+    envs: impl IntoIterator<Item = (String, String)>,
+    parent_exe_basename: Option<&str>,
+) -> String {
+    resolve_mcp_client_inner(raw, envs, parent_exe_basename)
+}
+
+fn resolve_mcp_client_inner(
+    raw: &str,
+    envs: impl IntoIterator<Item = (String, String)>,
+    parent_exe_basename: Option<&str>,
 ) -> String {
     let norm = normalize_client(raw);
     if client_is_known(&norm) && norm != "dsh" {
@@ -1201,7 +1238,169 @@ pub fn resolve_mcp_client_with_env(
             return agent.id.to_string();
         }
     }
+    // A known clientInfo (including `dsh`) returned above; the parent exe only
+    // refines an otherwise unattributed client.
+    if let Some(id) = parent_exe_basename.and_then(attribute_by_parent_exe) {
+        return id.to_string();
+    }
     norm
+}
+
+/// Maps a parent-process executable basename to an agent id (Issue #97).
+/// Antigravity CLI (`agy.exe acp`) sends an MCP `clientInfo.name` matching no `antigravity`
+/// matcher and only static `AGY_CLI_*` config env (deliberately not runtime markers), so the
+/// immediate parent exe is the remaining signal. Minimal by design: extend only with verified
+/// parent-exe evidence. Accepts a bare basename in any case; directory components, if ever
+/// passed, are stripped and never retained.
+pub fn attribute_by_parent_exe(exe_basename: &str) -> Option<&'static str> {
+    let base = exe_basename.rsplit(['\\', '/']).next().unwrap_or("");
+    let low = base.trim().to_ascii_lowercase();
+    match low.strip_suffix(".exe").unwrap_or(&low) {
+        "agy" => Some("antigravity"),
+        _ => None,
+    }
+}
+
+/// Lowercased basename of the immediate parent process executable, or `None` on any lookup
+/// failure. Only the basename leaves this function: the full image path (which can contain
+/// the user profile directory) is dropped before returning, so nothing path-like reaches
+/// `metrics.jsonl`.
+#[cfg(windows)]
+pub fn parent_exe_basename() -> Option<String> {
+    parent_exe_os::parent_exe_basename()
+}
+
+#[cfg(not(windows))]
+pub fn parent_exe_basename() -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+mod parent_exe_os {
+    use std::ffi::{c_void, OsString};
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// `PROCESS_BASIC_INFORMATION` from `winternl.h`. Every field is either a 32-bit `LONG`
+    /// or pointer-sized (`PVOID` / `ULONG_PTR`), and Windows x86_64 and aarch64 share the
+    /// same LLP64 C layout, so `repr(C)` matches the SDK struct on both (48 bytes; 24 on
+    /// 32-bit targets). The assertion below pins that layout at compile time.
+    #[repr(C)]
+    #[allow(dead_code)] // Written by ntdll; only the PID fields are read.
+    struct ProcessBasicInformation {
+        exit_status: i32,
+        peb_base_address: *mut c_void,
+        affinity_mask: usize,
+        base_priority: i32,
+        unique_process_id: usize,
+        inherited_from_unique_process_id: usize,
+    }
+
+    const _: () = assert!(
+        std::mem::size_of::<ProcessBasicInformation>() == 6 * std::mem::size_of::<usize>()
+            && std::mem::align_of::<ProcessBasicInformation>() == std::mem::align_of::<usize>()
+    );
+
+    const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
+
+    // `raw-dylib` binds straight to ntdll.dll's export: no import library is needed on
+    // either x86_64-pc-windows-msvc or aarch64-pc-windows-msvc.
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    extern "system" {
+        fn NtQueryInformationProcess(
+            process_handle: HANDLE,
+            process_information_class: u32,
+            process_information: *mut c_void,
+            process_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    fn parent_process_id() -> Option<u32> {
+        let mut info = ProcessBasicInformation {
+            exit_status: 0,
+            peb_base_address: std::ptr::null_mut(),
+            affinity_mask: 0,
+            base_priority: 0,
+            unique_process_id: 0,
+            inherited_from_unique_process_id: 0,
+        };
+        let len = u32::try_from(std::mem::size_of::<ProcessBasicInformation>()).ok()?;
+        // SAFETY: the pseudo-handle from GetCurrentProcess needs no closing, `info` is a
+        // writable buffer of exactly `len` bytes, and a null ReturnLength is permitted.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                GetCurrentProcess(),
+                PROCESS_BASIC_INFORMATION_CLASS,
+                std::ptr::addr_of_mut!(info).cast::<c_void>(),
+                len,
+                std::ptr::null_mut(),
+            )
+        };
+        // NTSTATUS: any negative value (high bit set) is an error.
+        if status < 0 {
+            return None;
+        }
+        let pid = info.inherited_from_unique_process_id;
+        if pid == 0 || pid == info.unique_process_id {
+            return None;
+        }
+        u32::try_from(pid).ok()
+    }
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: the handle came from a successful OpenProcess and is closed once.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    pub(super) fn parent_exe_basename() -> Option<String> {
+        let pid = parent_process_id()?;
+        // SAFETY: plain Win32 call; a null result is handled below.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        let handle = OwnedHandle(raw);
+        // Long-path aware: retry once with the 32K-character NT path limit.
+        for cap in [1024usize, 32_768] {
+            let mut buf = vec![0u16; cap];
+            let mut len = u32::try_from(cap).ok()?;
+            // SAFETY: `buf` holds `len` UTF-16 units and `len` is a valid in/out pointer.
+            let ok = unsafe {
+                QueryFullProcessImageNameW(handle.0, 0, buf.as_mut_ptr(), &mut len)
+            };
+            if ok == 0 {
+                continue;
+            }
+            let used = usize::try_from(len).ok()?.min(cap);
+            let full = OsString::from_wide(&buf[..used]);
+            // Keep only the lowercased basename; the full path is dropped here.
+            let base = std::path::Path::new(&full)
+                .file_name()?
+                .to_str()?
+                .to_ascii_lowercase();
+            return (!base.is_empty()).then_some(base);
+        }
+        None
+    }
+}
+
+static PARENT_BASENAME_CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// One-time (cached) parent-exe basename lookup for MCP `initialize`; `None` (lookup failure)
+/// keeps the slug / `other` behavior. Feed it to [`resolve_mcp_client_with_parent_fallback`].
+pub fn cached_parent_exe_basename() -> Option<String> {
+    PARENT_BASENAME_CACHE.get_or_init(parent_exe_basename).clone()
 }
 
 #[cfg(test)]
@@ -1472,5 +1671,87 @@ mod tests {
             find_agent("opencode").unwrap().config.preferred_alt_file_name,
             Some("opencode.jsonc")
         );
+    }
+
+    #[test]
+    fn parent_exe_fallback_attributes_agy_only_after_name_and_env_issue97() {
+        // `agy.exe acp` clientInfo matches no antigravity matcher and its env carries only
+        // static AGY_CLI_* config vars (not runtime markers).
+        let agy_config_env = vec![
+            ("AGY_CLI_AUTO_COMPACT_OVERRIDE".to_string(), "1".to_string()),
+            ("AGY_CLI_DISABLE_AUTO_UPDATE".to_string(), "1".to_string()),
+        ];
+        assert_eq!(
+            resolve_mcp_client_with_parent_fallback("acp", agy_config_env.clone(), Some("agy.exe")),
+            "antigravity"
+        );
+        assert_eq!(
+            resolve_mcp_client_with_parent_fallback("", agy_config_env.clone(), Some("AGY")),
+            "antigravity"
+        );
+        // Static config vars alone never attribute; without a parent nothing changes.
+        assert_eq!(resolve_mcp_client_with_env("acp", agy_config_env.clone()), "acp");
+        assert_eq!(resolve_mcp_client_with_env("", agy_config_env.clone()), "other");
+        assert_eq!(
+            resolve_mcp_client_with_parent_fallback("acp", agy_config_env.clone(), None),
+            "acp"
+        );
+        // A recognized clientInfo (including the DSH refinement path) wins over the parent.
+        assert_eq!(
+            resolve_mcp_client_with_parent_fallback(
+                "claude-code",
+                agy_config_env.clone(),
+                Some("agy.exe")
+            ),
+            "claude-code"
+        );
+        assert_eq!(
+            resolve_mcp_client_with_parent_fallback(
+                "dsh-mcp-client",
+                agy_config_env.clone(),
+                Some("agy.exe")
+            ),
+            "dsh"
+        );
+        // A runtime env marker wins over the parent.
+        assert_eq!(
+            resolve_mcp_client_with_parent_fallback(
+                "acp",
+                vec![("CODEX_THREAD_ID".to_string(), "t1".to_string())],
+                Some("agy.exe"),
+            ),
+            "codex"
+        );
+        // A non-matching parent keeps the slug / other.
+        assert_eq!(
+            resolve_mcp_client_with_parent_fallback("acp", agy_config_env, Some("cargo.exe")),
+            "acp"
+        );
+        assert_eq!(
+            resolve_mcp_client_with_parent_fallback("", Vec::new(), Some("cargo.exe")),
+            "other"
+        );
+    }
+
+    #[test]
+    fn attribute_by_parent_exe_map_is_minimal_and_path_safe_issue97() {
+        for name in ["agy.exe", "agy", "AGY.EXE", "Agy", r"C:\Users\demo\agy.exe", "/opt/agy"] {
+            assert_eq!(attribute_by_parent_exe(name), Some("antigravity"), "{name}");
+        }
+        for name in ["agyfoo.exe", "notagy.exe", "cargo.exe", "", ".exe", r"C:\agy\node.exe"] {
+            assert_eq!(attribute_by_parent_exe(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn parent_exe_basename_lookup_never_returns_a_path_issue97() {
+        // On the test host the parent is the cargo harness: any result is acceptable as long
+        // as the lookup does not panic and never surfaces a directory.
+        if let Some(base) = parent_exe_basename() {
+            assert!(!base.is_empty());
+            assert!(!base.contains(['\\', '/', ':']), "{base}");
+            assert_eq!(base, base.to_ascii_lowercase());
+        }
+        assert_eq!(cached_parent_exe_basename(), cached_parent_exe_basename());
     }
 }

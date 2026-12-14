@@ -95,6 +95,12 @@ enum Commands {
         /// Target a specific profile for profile-based agents such as DSH (overrides DSH_PROFILE)
         #[arg(long)]
         profile: Option<String>,
+        /// Use the current executable in-place instead of copying to %LOCALAPPDATA%\fastsh\fastsh.exe
+        #[arg(long, conflicts_with = "binary")]
+        no_copy: bool,
+        /// Register an explicit existing fastsh executable path instead of copying to %LOCALAPPDATA%\fastsh\fastsh.exe
+        #[arg(long, value_name = "PATH", conflicts_with = "no_copy")]
+        binary: Option<String>,
     },
     /// Remove fastsh from detected AI coding agent configs
     Uninstall {
@@ -539,7 +545,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill, list) with optional `wait_for` regex or `port:<N>` readiness check.")]
+    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill, list) with optional `wait_for` regex or `port:<N>` readiness check. Multi-line `wait_for` regexes (`\\r?\\n`, `(?s)`) must start within the last 16 KiB before new output.")]
     async fn session(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -1061,6 +1067,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             no_hooks,
             only,
             profile,
+            no_copy,
+            binary,
         } => match install::run_install_opts(
             dry_run,
             root.as_deref(),
@@ -1068,6 +1076,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             no_hooks,
             only.as_deref(),
             profile.as_deref(),
+            no_copy,
+            binary.as_deref(),
         ) {
             Ok(msg) => println!("{msg}"),
             Err(e) => {
@@ -1101,11 +1111,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let date_range = metrics::DateRange::parse(from.as_deref(), to.as_deref())
                 .map_err(anyhow::Error::msg)?;
             let path = metrics::metrics_path();
-            let events = metrics::read_events_from_path(&path);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&path);
             let agents = install::inspect_agent_status();
-            let snap = metrics::aggregate_with_date_range(
-                &events,
+            let snap = metrics::aggregate_ledger_windowed(
+                &path,
                 metrics::TimeWindow::parse(&window),
                 date_range,
                 None,
