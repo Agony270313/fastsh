@@ -650,6 +650,7 @@ enum JqExpr {
     Slice(Option<Box<JqExpr>>, Option<Box<JqExpr>>, bool),
     Iter(bool),
     Builtin(String, Option<Box<JqExpr>>),
+    Builtin2(String, Box<(JqExpr, JqExpr)>),
     BinOp(String, Box<JqExpr>, Box<JqExpr>),
     Neg(Box<JqExpr>),
     ArrayCtor(Option<Box<JqExpr>>),
@@ -705,6 +706,10 @@ impl Drop for JqExpr {
                     if let Some(x) = opt {
                         stack.push(std::mem::replace(x.as_mut(), JqExpr::Empty));
                     }
+                }
+                JqExpr::Builtin2(_, pair) => {
+                    stack.push(std::mem::replace(&mut pair.0, JqExpr::Empty));
+                    stack.push(std::mem::replace(&mut pair.1, JqExpr::Empty));
                 }
                 JqExpr::ObjCtor(entries) => {
                     for (k, v) in std::mem::take(entries) {
@@ -803,6 +808,7 @@ enum JqTokKind {
     StrInterp(Box<[JqStrPartRaw]>),
     Pipe,
     Comma,
+    Semi,
     Colon,
     Question,
     LParen,
@@ -1048,9 +1054,6 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, JqParseError> {
             '.' if two == ".." => {
                 return Err(JqParseError::Unsupported("recursive descent `..`"));
             }
-            ';' => {
-                return Err(JqParseError::Unsupported("multi-argument functions (`;`)"));
-            }
             '@' => {
                 // A standalone `@tsv` is built in. Every other format, and `@tsv "template"`
                 // (a format string applied to an interpolated literal), goes to a real jq.
@@ -1103,6 +1106,7 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, JqParseError> {
                     '.' => JqTokKind::Dot,
                     '|' => JqTokKind::Pipe,
                     ',' => JqTokKind::Comma,
+                    ';' => JqTokKind::Semi,
                     ':' => JqTokKind::Colon,
                     '?' => JqTokKind::Question,
                     '(' => JqTokKind::LParen,
@@ -1464,6 +1468,9 @@ impl JqParser {
                     &format!("jq: '{name}' requires '(...)' argument"),
                 )?;
                 let (arg, arg_h) = self.parse_expr(0, true, depth + 1)?;
+                if self.eat(&JqTokKind::Semi) {
+                    return self.parse_builtin2(name, arg, arg_h, depth);
+                }
                 self.expect(
                     &JqTokKind::RParen,
                     &format!("jq: unmatched '(' in '{name}'"),
@@ -1487,6 +1494,25 @@ impl JqParser {
             }
             _ => Err(JqParseError::Unsupported(JQ_UNSUPPORTED_FUNCTION)),
         }
+    }
+
+    #[inline(never)]
+    fn parse_builtin2(
+        &mut self,
+        name: String,
+        arg: JqExpr,
+        arg_h: usize,
+        depth: usize,
+    ) -> Result<(JqExpr, usize), JqParseError> {
+        if name != "test" {
+            return Err(JqParseError::Unsupported("multi-argument functions (`;`)"));
+        }
+        let (flags, flags_h) = self.parse_expr(0, true, depth + 1)?;
+        self.expect(&JqTokKind::RParen, &format!("jq: unmatched '(' in '{name}'"))?;
+        Ok((
+            JqExpr::Builtin2(name, Box::new((arg, flags))),
+            Self::check_height(1 + arg_h.max(flags_h))?,
+        ))
     }
 
     #[inline(never)]
@@ -1703,6 +1729,9 @@ fn parse_jq_expr(raw: &str) -> Result<JqExpr, JqParseError> {
     let mut parser = JqParser { toks, pos: 0 };
     let (expr, _height) = parser.parse_expr(0, true, 0)?;
     if parser.pos < parser.toks.len() {
+        if parser.toks[parser.pos].kind == JqTokKind::Semi {
+            return Err(JqParseError::Unsupported("multi-argument functions (`;`)"));
+        }
         return Err("jq: unexpected trailing tokens in filter".into());
     }
     Ok(expr)
@@ -2065,6 +2094,10 @@ fn validate_jq_vars(expr: &JqExpr, vars: &HashMap<String, Value>) -> Result<(), 
                     stack.push(x);
                 }
             }
+            JqExpr::Builtin2(_, pair) => {
+                stack.push(&pair.1);
+                stack.push(&pair.0);
+            }
             JqExpr::ObjCtor(entries) => {
                 for (k, v) in entries.iter().rev() {
                     stack.push(v);
@@ -2294,6 +2327,73 @@ fn jq_index_into(
         }
     }
     Ok(())
+}
+
+#[inline(never)]
+fn eval_jq_builtin2(
+    name: &str,
+    pair: &(JqExpr, JqExpr),
+    input: &Value,
+    depth: usize,
+    vars: &HashMap<String, Value>,
+    abort: &AtomicBool,
+) -> Result<Vec<Value>, String> {
+    if name != "test" {
+        return Err(format!("jq: unknown 2-arg builtin '{name}'"));
+    }
+    let patterns = eval_jq_depth(&pair.0, input, depth + 1, vars, abort)?;
+    let flags_list = eval_jq_depth(&pair.1, input, depth + 1, vars, abort)?;
+    let hay = input.as_str().unwrap_or("");
+    let mut out = Vec::with_capacity(patterns.len() * flags_list.len());
+    for pat_val in &patterns {
+        let pat = pat_val.as_str().unwrap_or("");
+        for fl_val in &flags_list {
+            let fl = fl_val.as_str().unwrap_or("");
+            let mut prefix = String::new();
+            let mut seen = [false; 4];
+            for ch in fl.chars() {
+                match ch {
+                    'i' => {
+                        if !seen[0] {
+                            seen[0] = true;
+                            prefix.push('i');
+                        }
+                    }
+                    'm' => {
+                        if !seen[1] {
+                            seen[1] = true;
+                            prefix.push('m');
+                        }
+                    }
+                    's' => {
+                        if !seen[2] {
+                            seen[2] = true;
+                            prefix.push('s');
+                        }
+                    }
+                    'x' => {
+                        if !seen[3] {
+                            seen[3] = true;
+                            prefix.push('x');
+                        }
+                    }
+                    'g' => {}
+                    _ => {
+                        return Err(format!(
+                            "jq: {ch} is not a valid regex flag in test/2"
+                        ));
+                    }
+                }
+            }
+            let effective = if prefix.is_empty() {
+                pat.to_string()
+            } else {
+                format!("(?{prefix}){pat}")
+            };
+            out.push(Value::Bool(jq_regex_test(&effective, hay)));
+        }
+    }
+    Ok(out)
 }
 
 fn eval_jq_depth(
@@ -2603,6 +2703,9 @@ fn eval_jq_depth(
                 }
             }
             Ok(out)
+        }
+        JqExpr::Builtin2(name, pair) => {
+            eval_jq_builtin2(name, pair, input, depth, vars, abort)
         }
         JqExpr::Builtin(name, arg) => match name.as_str() {
             "length" => {
@@ -4251,7 +4354,6 @@ mod tests {
             "$__loc__",
             "env",
             r#"sub("a"; "b")"#,
-            r#"test("a"; "i")"#,
             "unique_by(.a)",
             "lenght",
             r#""\(.a | @csv)""#,
@@ -4514,6 +4616,16 @@ mod tests {
             ev("map_values(. * 2)", &obj).unwrap(),
             vec![serde_json::json!({"a": 2, "b": 4, "c": 6})]
         );
+        let mixed: Value = serde_json::json!({"Version": "1.6", "HookHealth": "ok", "other": 1}).into();
+        assert_eq!(
+            ev(r#"to_entries | map(select(.key | test("ver|hook"; "i"))) | from_entries"#, &mixed).unwrap(),
+            vec![serde_json::json!({"Version": "1.6", "HookHealth": "ok"})]
+        );
+        assert_eq!(
+            ev(r#"test("^foo\nbar"; "im")"#, &Value::String("a\nFOO\nbar".into())).unwrap(),
+            vec![Value::Bool(true)]
+        );
+        assert!(ev(r#"test("a"; "z")"#, &Value::String("a".into())).is_err());
         assert_eq!(
             ev("map_values(select(. > 1))", &obj).unwrap(),
             vec![serde_json::json!({"b": 2, "c": 3})]
